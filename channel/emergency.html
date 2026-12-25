@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="referrer" content="no-referrer">
+<meta name="author" content="@Sony Hindi">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/plyr@3.7.8/dist/plyr.css">
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plyr@3.7.8/dist/plyr.polyfilled.min.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+html,body{width:100%;height:100%;background:#000;overflow:hidden;font-family:Arial,sans-serif;}
+.video-container{position:relative;width:100%;height:100%;background:#000;}
+#player-wrap{position:absolute;inset:0;}
+#player-wrap .plyr{height:100%;}
+#player-wrap .plyr__video-wrapper{height:100%;}
+#video{display:block;width:100%;height:100%;object-fit:contain;background:#000;}
+#credit{position:fixed;top:14px;right:16px;z-index:10;color:rgba(255,255,255,.85);background:rgba(0,0,0,.5);border:1px solid rgba(255,255,255,.18);border-radius:6px;padding:5px 10px;font-size:12px;font-weight:600;pointer-events:none;user-select:none;}
+#status{position:fixed;left:14px;bottom:58px;z-index:20;color:#fff;background:rgba(15,15,15,.88);border:1px solid rgba(255,255,255,.25);border-radius:8px;padding:8px 14px;font-size:13px;cursor:pointer;pointer-events:none;max-width:70vw;}
+#status:empty{display:none;}
+</style>
+</head>
+<body>
+<div class="video-container">
+  <div id="player-wrap">
+    <video id="video" autoplay playsinline preload="auto"></video>
+  </div>
+</div>
+<div id="credit">@CnpTV Live</div>
+<div id="status"></div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Live stream player - v4: Plyr + hls.js (completely new player stack)
+   Requested change: the Shaka-based players worked on localhost but not
+   after deployment, so this build uses a totally different engine:
+     1. Plyr 3.7.8 (pinned) for the UI - light and stable.
+     2. hls.js 1.5.13 (pinned) as the playback engine - industry standard
+        for HLS in Chrome/Android, smooth ABR quality switching without
+        the freeze-on-switch problem, built-in gap jumping and nudging.
+     3. Native HLS (video.src) fallback for Safari/iOS and as an escape
+        hatch if the hls.js engine keeps failing.
+     4. Multi-CDN loader: jsdelivr -> unpkg -> gcore mirrors, each with a
+        timeout, so one blocked CDN cannot kill the player.
+   Stream link handling (fixes the "works locally, dead on hosting" case):
+     - ?url= / ?src= / ?stream= query param beats everything.
+     - A "stream.txt" file next to this page (first line = full link) is
+       checked next, so a fresh token can be deployed by uploading one
+       tiny text file instead of editing the player.
+     - The built-in hdnea token expiry is detected and shown clearly
+       ("Stream link expired ...") instead of an endless mystery.
+   Recovery systems (all active, engine-independent):
+     - Stall watchdog: gap jump -> resync to live -> full reload.
+     - Serialized reload engine, unlimited retries, exponential backoff.
+     - hls.js fatal-error classification + media error recovery.
+     - Network online/offline, tab visibility, video "ended" recovery.
+   ===================================================================== */
+
+const DEFAULT_STREAM_URL = "https://sonyeventsglobal.akamaized.net/hls/live/2119931/cricodi_2711/ENG/std_lrh-800300010.m3u8?hdnea=exp=1795858467~acl=/*~id=47937081461231373293762517059109~hmac=98e3b1ab3b6d4d82565ed6a07171c93ddeb8a5e32690f1b55c7614f5e3a827f7";
+
+/* Player libraries: pinned versions, several mirrors, per-CDN timeout. */
+const LIBS = [
+  {
+    global: "Hls",
+    urls: [
+      "https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js",
+      "https://unpkg.com/hls.js@1.5.13/dist/hls.min.js",
+      "https://gcore.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js",
+      "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"
+    ]
+  },
+  {
+    global: "Plyr",
+    urls: [
+      "https://cdn.jsdelivr.net/npm/plyr@3.7.8/dist/plyr.polyfilled.min.js",
+      "https://unpkg.com/plyr@3.7.8/dist/plyr.polyfilled.min.js",
+      "https://gcore.jsdelivr.net/npm/plyr@3.7.8/dist/plyr.polyfilled.min.js"
+    ]
+  }
+];
+
+/* ----- Recovery tuning ----- */
+const MAX_HLS_RELOADS = 2;         // hls.js reload attempts before native HLS
+const MIN_RELOAD_GAP_MS = 3000;    // minimum time between two reloads
+const MAX_RELOAD_DELAY = 15000;    // backoff ceiling for reconnection attempts
+const CDN_LOAD_TIMEOUT_MS = 15000; // per-CDN download timeout
+const BOOT_RETRY_DELAY_MS = 10000; // delay between player-download retries
+const HLS_INIT_TIMEOUT_MS = 20000; // max wait for the first manifest
+
+const video = document.getElementById("video");
+const statusEl = document.getElementById("status");
+
+/* ----- Player state ----- */
+let engine = "none";       // "none" | "hls" (hls.js) | "native" (video.src)
+let hls = null;            // hls.js instance
+let plyr = null;           // Plyr UI instance
+let initStarted = false;   // an engine is running
+let bootStarted = false;   // boot sequence running
+
+/* ----- Stream link state ----- */
+let streamUrl = "";
+
+/* ----- Position tracking ----- */
+let resumePosition = null; // position to restore after a reload
+let lastPosition = 0;
+
+/* ----- Reload engine state ----- */
+let loadGeneration = 0;    // bumped to invalidate stale async work
+let reloadTimer = null;
+let reloadChain = Promise.resolve();
+let lastReloadStartedAt = 0;
+let hlsReloads = 0;        // hls.js reload attempts since last success
+let nativeReloads = 0;
+let consecutiveReloadFailures = 0;
+let mediaRecoverAttempts = 0;
+
+/* ----- Stall watchdog state ----- */
+let lastProgressTime = 0;  // last currentTime that showed progress
+let stallChecks = 0;       // consecutive 1s checks without progress
+let lastRecoveryLevel = 0; // highest recovery step already applied
+
+let statusTimer = null;
+let wakeLock = null;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/* ----- Status bar (with optional auto-hide) ----- */
+function showStatus(message, clickable = false, autoHideMs = 0) {
+  clearTimeout(statusTimer);
+  statusEl.textContent = message;
+  statusEl.style.pointerEvents = clickable ? "auto" : "none";
+  if (autoHideMs > 0 && message) {
+    statusTimer = setTimeout(() => {
+      if (statusEl.textContent === message) showStatus("");
+    }, autoHideMs);
+  }
+}
+
+/* =====================================================================
+   Stream link resolution + token expiry detection
+===================================================================== */
+function queryStreamOverride() {
+  try {
+    const q = new URLSearchParams(window.location.search);
+    const u = q.get("url") || q.get("src") || q.get("stream") || "";
+    if (u && /^https?:\/\//i.test(u)) return u.trim();
+  } catch (e) { /* very old browser: ignore */ }
+  return null;
+}
+
+async function fetchStreamTxtOverride() {
+  // A "stream.txt" file next to this page, first line = full stream link.
+  // Lets you deploy a fresh token by uploading one small text file.
+  try {
+    const res = await fetch("stream.txt?ts=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) return null;
+    const text = (await res.text()).trim().split(/\r?\n/)[0].trim();
+    if (/^https?:\/\/.+/i.test(text)) return text;
+  } catch (e) { /* no stream.txt: fine */ }
+  return null;
+}
+
+async function resolveStreamUrl() {
+  const override = queryStreamOverride();
+  if (override) return override;
+  const txt = await fetchStreamTxtOverride();
+  if (txt) return txt;
+  return DEFAULT_STREAM_URL;
+}
+
+function tokenExpiryFromUrl(url) {
+  // Akamai-style token: ...?hdnea=exp=1795858467~acl=/*~id=...~hmac=...
+  const match = /exp=(\d{9,12})/.exec(url || "");
+  if (!match) return null;
+  const seconds = parseInt(match[1], 10);
+  if (!Number.isFinite(seconds) || seconds < 1000000000) return null;
+  return seconds * 1000; // milliseconds
+}
+
+function expiredMessage(url) {
+  const expiry = tokenExpiryFromUrl(url);
+  if (expiry && Date.now() > expiry) {
+    const when = new Date(expiry).toLocaleString();
+    return "Stream link EXPIRED (was valid until " + when + ") - upload a fresh link via stream.txt or ?src=";
+  }
+  return null;
+}
+
+/* ----- Native HLS support check (Safari/iOS/Android: yes, desktop Chrome: no) ----- */
+function canPlayNativeHls() {
+  try {
+    return !!video.canPlayType("application/vnd.apple.mpegurl");
+  } catch (e) {
+    return false;
+  }
+}
+
+/* ----- Position helpers ----- */
+function currentPosition() {
+  const value = Number(video.currentTime);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function positionForReload() {
+  if (resumePosition !== null) return resumePosition;
+  if (lastPosition > 0) return lastPosition;
+  const current = currentPosition();
+  return current !== null && current > 0 ? current : null;
+}
+
+function restoreSavedPosition() {
+  if (resumePosition === null) return;
+
+  const target = resumePosition;
+  let range = null;
+  try {
+    const ranges = video.seekable;
+    if (ranges && ranges.length) {
+      const last = ranges.length - 1;
+      range = { start: ranges.start(last), end: ranges.end(last) };
+    }
+  } catch (e) {}
+
+  if (!range) return;
+
+  if (target < range.start - 0.5) {
+    // Paused point fell out of the live window - continue from live edge.
+    resumePosition = null;
+    showStatus("Paused point is no longer available - resuming live", false, 4000);
+    return;
+  }
+
+  // Stay at least 1.5s behind the live edge; seeking right onto the edge
+  // often causes an endless buffering loop on live streams.
+  const safeEnd = Math.max(range.start, range.end - 1.5);
+  const safeTarget = Math.min(Math.max(target, range.start), safeEnd);
+
+  try {
+    if (Math.abs(video.currentTime - safeTarget) > 0.35) {
+      video.currentTime = safeTarget;
+    }
+    resumePosition = null;
+    lastPosition = safeTarget;
+  } catch (e) {
+    // Keep resumePosition; another media event will retry the seek.
+  }
+}
+
+/* ----- Media element listeners ----- */
+video.addEventListener("timeupdate", () => {
+  if (!video.paused) {
+    const value = currentPosition();
+    if (value !== null) lastPosition = value;
+  }
+});
+
+video.addEventListener("pause", () => {
+  if (!video.ended) {
+    const value = currentPosition();
+    if (value !== null && value > 0) {
+      resumePosition = value;
+      lastPosition = value;
+    }
+  }
+});
+
+video.addEventListener("seeked", () => {
+  const value = currentPosition();
+  if (value !== null) {
+    lastPosition = value;
+    if (video.paused) resumePosition = value;
+  }
+});
+
+video.addEventListener("play", () => {
+  restoreSavedPosition();
+  if (resumePosition !== null) requestAnimationFrame(restoreSavedPosition);
+});
+video.addEventListener("loadedmetadata", restoreSavedPosition);
+video.addEventListener("canplay", restoreSavedPosition);
+
+video.addEventListener("waiting", () => {
+  if (!video.paused) showStatus("Buffering...");
+});
+
+video.addEventListener("playing", () => {
+  showStatus("");
+  resetStallTracking();
+});
+
+video.addEventListener("ended", () => {
+  // A live stream should never end - reload and resync automatically.
+  scheduleReload("stream-ended", 1000);
+});
+
+/* ----- Manual tap-to-play / unmute ----- */
+statusEl.addEventListener("click", async () => {
+  try {
+    if (video.muted) {
+      video.muted = false;
+      video.volume = 1;
+    }
+    if (video.paused) await video.play();
+    showStatus("");
+  } catch (e) {
+    showStatus("Tap to play", true);
+  }
+});
+
+async function startWithAudioFallback() {
+  try {
+    video.muted = false;
+    video.volume = 1;
+    await video.play();
+    showStatus("");
+  } catch (e) {
+    try {
+      video.muted = true;
+      await video.play();
+      showStatus("Tap to unmute", true);
+    } catch (e2) {
+      showStatus("Tap to play", true);
+    }
+  }
+}
+
+/* =====================================================================
+   Plyr UI (optional enhancement - playback never depends on it)
+===================================================================== */
+function ensurePlyr() {
+  if (plyr || !window.Plyr) return;
+  try {
+    plyr = new Plyr(video, {
+      controls: ["play-large", "play", "mute", "volume", "current-time", "fullscreen"],
+      seekTime: 15,
+      keyboard: { focused: true, global: false },
+      tooltips: { controls: false, seek: false },
+      storage: { enabled: false }
+    });
+  } catch (e) {
+    plyr = null;
+    video.controls = true; // plain native controls instead
+  }
+}
+
+/* =====================================================================
+   hls.js engine
+===================================================================== */
+const HLS_CONFIG = {
+  enableWorker: true,
+  // Buffering: keep a solid cushion without chasing the live edge too hard.
+  backBufferLength: 45,
+  maxBufferLength: 25,
+  maxMaxBufferLength: 45,
+  maxBufferSize: 60 * 1000 * 1000,
+  // Live edge management: stay close to the edge and catch up gently,
+  // so the player never falls behind far enough to starve.
+  liveSyncDurationCount: 3,
+  maxLiveSyncPlaybackRate: 1.5,
+  // ABR: start around 720p, cap to screen size, switch conservatively.
+  capLevelToPlayerSize: true,
+  startLevel: -1,
+  abrEwmaDefaultEstimate: 2000000,
+  abrEwmaFastLive: 2.5,
+  abrEwmaSlowLive: 8,
+  abrBandWidthFactor: 0.9,
+  abrBandWidthUpFactor: 0.7,
+  // Retries: small network hiccups heal on their own.
+  fragLoadingMaxRetry: 8,
+  fragLoadingRetryDelay: 800,
+  fragLoadingMaxRetryTimeout: 16000,
+  manifestLoadingMaxRetry: 6,
+  manifestLoadingRetryDelay: 800,
+  manifestLoadingMaxRetryTimeout: 16000,
+  levelLoadingMaxRetry: 6,
+  levelLoadingRetryDelay: 800,
+  levelLoadingMaxRetryTimeout: 16000,
+  // Anti-stall: hls.js nudges the playhead over gaps automatically.
+  nudgeMaxRetry: 10,
+  nudgeOffset: 0.15
+};
+
+function onHlsError(event, data) {
+  if (!data || !data.fatal) return; // hls.js recovers non-fatal errors itself
+  if (engine !== "hls") return;
+  consecutiveReloadFailures++;
+
+  // Media errors: hls.js has a built-in recovery - try it first.
+  if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoverAttempts < 2 && hls) {
+    mediaRecoverAttempts++;
+    try {
+      hls.recoverMediaError();
+      showStatus("Fixing playback...");
+      return;
+    } catch (e) { /* fall through to a full reload */ }
+  }
+
+  scheduleReload("hls-" + String(data.details || data.type || "error"), backoffDelay());
+}
+
+function startHlsEngine() {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("hls init timeout"));
+    }, HLS_INIT_TIMEOUT_MS);
+    const settle = (ok, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (ok) resolve(arg); else reject(arg);
+    };
+
+    try {
+      hls = new Hls(HLS_CONFIG);
+    } catch (e) {
+      settle(false, e);
+      return;
+    }
+
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      ensurePlyr();
+      settle(true);
+    });
+    hls.on(Hls.Events.ERROR, onHlsError);
+
+    try {
+      hls.loadSource(streamUrl);
+      hls.attachMedia(video);
+    } catch (e) {
+      settle(false, e);
+    }
+  });
+}
+
+/* =====================================================================
+   Reload engine
+   Every recovery that needs a fresh load goes through this single
+   engine, so reloads are serialized (one at a time), generation-guarded
+   (stale async work is dropped) and can never overlap or race.
+===================================================================== */
+function backoffDelay() {
+  const attempts = Math.min(consecutiveReloadFailures, 4);
+  return Math.min(1000 * Math.pow(2, attempts), MAX_RELOAD_DELAY);
+}
+
+function scheduleReload(reason, delayMs = 1000) {
+  if (!initStarted) return;
+  loadGeneration++; // invalidate any stale async work from earlier loads
+  clearTimeout(reloadTimer);
+  reloadTimer = setTimeout(() => {
+    const gen = loadGeneration;
+    reloadChain = reloadChain
+      .then(() => performReload(reason, gen))
+      .catch(() => {});
+  }, delayMs);
+}
+
+async function performReload(reason, gen) {
+  if (gen !== loadGeneration) return;
+  if (engine === "none") {
+    bootStarted = false;
+    bootPlayer();
+    return;
+  }
+
+  // Never reload more often than MIN_RELOAD_GAP_MS.
+  const sinceLast = Date.now() - lastReloadStartedAt;
+  if (sinceLast > 0 && sinceLast < MIN_RELOAD_GAP_MS) {
+    await sleep(MIN_RELOAD_GAP_MS - sinceLast);
+    if (gen !== loadGeneration) return;
+  }
+  lastReloadStartedAt = Date.now();
+
+  // Show a clear message if the link token has expired.
+  const expired = expiredMessage(streamUrl);
+  if (expired) {
+    showStatus(expired);
+  } else {
+    showStatus("Reconnecting...");
+  }
+
+  if (resumePosition === null) {
+    const saved = positionForReload();
+    if (saved !== null) resumePosition = saved;
+  }
+
+  // Preferred path: rebuild the hls.js pipeline while attempts are left.
+  if (engine === "hls") {
+    if (hlsReloads < MAX_HLS_RELOADS) {
+      hlsReloads++;
+      try {
+        if (hls) {
+          try { hls.destroy(); } catch (e) {}
+          hls = null;
+        }
+        await startHlsEngine();
+        hlsReloads = 0;
+        consecutiveReloadFailures = 0;
+        mediaRecoverAttempts = 0;
+        resetStallTracking();
+        await startWithAudioFallback();
+        return;
+      } catch (e) {
+        consecutiveReloadFailures++;
+      }
+    }
+    // Escalate to native HLS (Safari/iOS/Android can play HLS directly).
+    if (canPlayNativeHls()) {
+      engine = "native";
+      if (hls) {
+        try { hls.destroy(); } catch (e) {}
+        hls = null;
+      }
+    } else {
+      // Native HLS impossible here - keep retrying hls.js with backoff;
+      // it is the only path that can ever recover on this browser.
+      hlsReloads = 0;
+      scheduleReload("hls-retry", backoffDelay());
+      return;
+    }
+  }
+
+  // Native engine.
+  if (engine === "native") {
+    nativeReloads++;
+    video.src = streamUrl;
+    video.load();
+    resetStallTracking();
+    await startWithAudioFallback();
+  }
+}
+
+/* ----- Native playback errors: retry forever with exponential backoff ----- */
+video.addEventListener("error", () => {
+  if (engine !== "native") return; // hls.js reports through onHlsError
+  consecutiveReloadFailures++;
+  showStatus("Reconnecting... (attempt " + (nativeReloads + 1) + ")");
+  scheduleReload("native-error", backoffDelay());
+});
+
+/* =====================================================================
+   Stall watchdog
+   Runs once per second. If the playhead stops advancing while the video
+   is supposed to be playing, recovery escalates step by step:
+     level 1 (~3s frozen):  jump over a small buffer gap
+     level 2 (~7s frozen):  resync to the live edge when far behind
+     level 3 (~12s frozen): full reload through the reload engine
+===================================================================== */
+function resetStallTracking() {
+  stallChecks = 0;
+  lastRecoveryLevel = 0;
+  mediaRecoverAttempts = 0;
+  lastProgressTime = currentPosition() || 0;
+}
+
+function findGapJumpTarget() {
+  try {
+    const now = video.currentTime;
+    const ranges = video.buffered;
+    for (let i = 0; i < ranges.length; i++) {
+      const start = ranges.start(i);
+      const end = ranges.end(i);
+      // Small hole between the playhead and the next buffered range.
+      if (now < start - 0.05 && start - now <= 4 && end > start) {
+        return Math.min(start + 0.1, end - 0.1);
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+function seekToLiveEdge() {
+  try {
+    const ranges = video.seekable;
+    if (ranges && ranges.length) {
+      const last = ranges.length - 1;
+      const end = ranges.end(last);
+      const start = ranges.start(last);
+      if (Number.isFinite(end) && end > start) {
+        showStatus("Resyncing to live...");
+        video.currentTime = Math.max(start, end - 1.5);
+        return true;
+      }
+    }
+  } catch (e) {}
+  return false;
+}
+
+function playbackHealthCheck() {
+  if (!initStarted) return;
+  if (document.hidden) return; // throttled while hidden; handled on visibilitychange
+  if (video.paused || video.ended || video.seeking) {
+    if (stallChecks > 0) resetStallTracking();
+    lastProgressTime = currentPosition() || 0;
+    return;
+  }
+
+  const now = currentPosition();
+  if (now === null) return;
+
+  if (now > lastProgressTime + 0.15) {
+    // Playhead is advancing - everything is healthy.
+    if (stallChecks > 0 || consecutiveReloadFailures > 0) {
+      resetStallTracking();
+      consecutiveReloadFailures = 0;
+    }
+    lastProgressTime = now;
+    return;
+  }
+
+  // No progress in the last second - possible stall.
+  stallChecks++;
+
+  // Level 1: jump over a small buffer gap (typical after quality switches).
+  if (stallChecks >= 3 && lastRecoveryLevel < 1) {
+    const target = findGapJumpTarget();
+    if (target !== null) {
+      lastRecoveryLevel = 1;
+      showStatus("Fixing playback gap...");
+      try { video.currentTime = target; } catch (e) {}
+      return;
+    }
+  }
+
+  // Level 2: hard resync to the live edge when we fell too far behind.
+  if (stallChecks >= 7 && lastRecoveryLevel < 2) {
+    try {
+      const ranges = video.seekable;
+      if (ranges && ranges.length) {
+        const last = ranges.length - 1;
+        if (ranges.end(last) - video.currentTime > 8) {
+          lastRecoveryLevel = 2;
+          seekToLiveEdge();
+          return;
+        }
+      }
+    } catch (e) {}
+  }
+
+  // Level 3: nothing else worked - full reload.
+  if (stallChecks >= 12 && lastRecoveryLevel < 3) {
+    lastRecoveryLevel = 3;
+    showStatus("Recovering stream...");
+    scheduleReload("stall", 500);
+  }
+}
+
+setInterval(playbackHealthCheck, 1000);
+
+/* ----- Network changes ----- */
+window.addEventListener("offline", () => {
+  showStatus("Network offline - waiting for connection...");
+});
+
+window.addEventListener("online", () => {
+  const now = currentPosition();
+  const progressing = now !== null && now > lastProgressTime + 0.15;
+  if (video.paused || progressing) return; // no recovery needed
+  showStatus("Network back - reconnecting...");
+  scheduleReload("network-online", 1000);
+});
+
+/* ----- Visibility changes: re-acquire wake lock, resume stall checks ----- */
+async function requestWakeLock() {
+  if (!("wakeLock" in navigator)) return;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+  } catch (e) {}
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    requestWakeLock(); // the browser releases the wake lock when hidden
+    lastProgressTime = currentPosition() || 0; // avoid a false stall right after returning
+  }
+});
+
+requestWakeLock();
+
+/* =====================================================================
+   Library loader (multi-CDN, per-CDN timeout)
+   The <head> tags already tried the primary jsdelivr files; anything
+   still missing is retried from the mirror CDNs here.
+===================================================================== */
+function loadScriptElement(src, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      el.remove();
+      reject(new Error("timeout"));
+    }, timeoutMs || CDN_LOAD_TIMEOUT_MS);
+    el.src = src;
+    el.async = true;
+    el.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    el.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      el.remove();
+      reject(new Error("load error"));
+    };
+    document.head.appendChild(el);
+  });
+}
+
+async function ensureLibs() {
+  for (const lib of LIBS) {
+    if (window[lib.global]) continue;
+    for (const src of lib.urls) {
+      showStatus("Loading player components...");
+      try {
+        await loadScriptElement(src);
+        if (window[lib.global]) break;
+      } catch (e) { /* try the next mirror */ }
+    }
+  }
+}
+
+/* =====================================================================
+   Boot sequence
+===================================================================== */
+function handleNoEngine() {
+  if (canPlayNativeHls()) {
+    engine = "native";
+    initStarted = true;
+    video.src = streamUrl;
+    video.load();
+    resetStallTracking();
+    startWithAudioFallback();
+    return;
+  }
+  // Nothing can play yet - retry the downloads; the network or a CDN
+  // mirror may come back at any moment.
+  showStatus("Slow network - retrying player download...");
+  setTimeout(() => {
+    bootStarted = false;
+    bootPlayer();
+  }, BOOT_RETRY_DELAY_MS);
+}
+
+async function bootPlayer() {
+  if (bootStarted) return;
+  bootStarted = true;
+
+  // Resolve the stream link: ?src= -> stream.txt -> hardcoded default.
+  streamUrl = await resolveStreamUrl();
+  if (!streamUrl) {
+    showStatus("Add your stream link (STREAM_URL, stream.txt or ?src=)");
+    return;
+  }
+
+  // Make an expired token immediately visible instead of a mystery.
+  const expired = expiredMessage(streamUrl);
+  if (expired) {
+    showStatus(expired);
+  }
+
+  await ensureLibs();
+
+  // Plyr is cosmetic: fall back to plain native controls without it.
+  if (window.Plyr) {
+    video.controls = false;
+  } else {
+    video.controls = true;
+  }
+
+  // Engine 1: hls.js on any Media Source Extensions browser.
+  if (window.Hls && Hls.isSupported()) {
+    engine = "hls";
+    initStarted = true;
+    try {
+      await startHlsEngine();
+      resetStallTracking();
+      await startWithAudioFallback();
+      return;
+    } catch (e) {
+      scheduleReload("initial-load-failed", 800);
+      return;
+    }
+  }
+
+  // Engine 2: native HLS (Safari/iOS, and Android Chrome if MSE is off).
+  if (window.Hls && !Hls.isSupported() && canPlayNativeHls()) {
+    engine = "native";
+    initStarted = true;
+    ensurePlyr();
+    video.src = streamUrl;
+    video.load();
+    resetStallTracking();
+    await startWithAudioFallback();
+    return;
+  }
+
+  handleNoEngine();
+}
+
+bootPlayer();
+</script>
+<script data-cfasync="false" src="https://capitalhospitals.org/1/f8f852a3e38c84e55f1c05d4c9e28e6f"></script>
+</body>
+</html>
